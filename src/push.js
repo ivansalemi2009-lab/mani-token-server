@@ -21,6 +21,44 @@ const { createSign } = require('node:crypto');
 const FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
 const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 
+const CALL_CHANNEL_ID = 'chiamate';
+
+// Costruisce il messaggio FCM (API HTTP v1) per un dispositivo.
+// Le CHIAMATE (data.type «chiamata-in-arrivo») viaggiano da
+// chiamate vere (correzione prova reale 1.4.6, 2026-12-29: al
+// chiamato arrivava la notifica ma NON lo squillo):
+// - android.priority HIGH: consegna immediata, il dispositivo si
+//   sveglia anche in riposo (con la priorità normale la notifica
+//   può restare in coda e arrivare in silenzio);
+// - canale dedicato «chiamate» (creato dall'app a importanza
+//   massima, con suono): niente più canale predefinito muto;
+// - notification_priority PRIORITY_MAX e visibility PUBLIC:
+//   comparsa improvvisa a schermo e visibile da schermata di
+//   blocco;
+// - ttl 30 secondi: uno squillo vecchio non deve arrivare dopo.
+// Le altre push restano notifiche normali, senza blocco android.
+function buildFcmMessage({ token, title, body, data } = {}) {
+  const message = {
+    token: String(token),
+    notification: { title: String(title), body: String(body || '') },
+    data: Object.fromEntries(Object.entries(data || {}).map(([k, v]) => [k, String(v)]))
+  };
+  if (message.data.type === 'chiamata-in-arrivo') {
+    message.android = {
+      priority: 'HIGH',
+      ttl: '30s',
+      notification: {
+        channel_id: CALL_CHANNEL_ID,
+        notification_priority: 'PRIORITY_MAX',
+        visibility: 'PUBLIC',
+        default_sound: true,
+        default_vibrate_timings: true
+      }
+    };
+  }
+  return message;
+}
+
 function base64url(input) {
   return Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
@@ -83,11 +121,7 @@ function createPushSender({ serviceAccount, projectId, fetchFn } = {}) {
     let sent = 0;
     for (const deviceToken of list) {
       try {
-        const message = {
-          token: deviceToken,
-          notification: { title: String(title), body: String(body || '') },
-          data: Object.fromEntries(Object.entries(data || {}).map(([k, v]) => [k, String(v)]))
-        };
+        const message = buildFcmMessage({ token: deviceToken, title, body, data });
         const res = await doFetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -102,4 +136,4 @@ function createPushSender({ serviceAccount, projectId, fetchFn } = {}) {
   return { available, send };
 }
 
-module.exports = { createPushSender, readPushConfig };
+module.exports = { createPushSender, readPushConfig, buildFcmMessage, CALL_CHANNEL_ID };
