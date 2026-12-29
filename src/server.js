@@ -21,8 +21,11 @@
 
 const http = require('node:http');
 const { generateAgoraToken } = require('./generate-token');
+const { createAiJobs, readAiConfig } = require('./ai');
+const { createPaymentsService, readPaymentsConfig } = require('./payments');
+const { createPushSender, readPushConfig } = require('./push');
 
-const MAX_BODY_BYTES = 16 * 1024;
+const MAX_BODY_BYTES = 64 * 1024;
 
 function readConfig(env = process.env) {
   const expire = Number(env.TOKEN_EXPIRE_SECONDS || 3600);
@@ -30,7 +33,14 @@ function readConfig(env = process.env) {
     appId: env.AGORA_APP_ID || '',
     appCertificate: env.AGORA_APP_CERTIFICATE || '',
     port: Number(env.PORT || 8787),
-    tokenExpireSeconds: Number.isInteger(expire) && expire > 0 ? expire : 3600
+    tokenExpireSeconds: Number.isInteger(expire) && expire > 0 ? expire : 3600,
+    // Sezione AI (release 1.3.0): chiave fal.ai SOLO da ambiente.
+    ai: readAiConfig(env),
+    // Pagamenti Stripe Connect (blocco F): chiave SOLO da ambiente.
+    payments: readPaymentsConfig(env),
+    // Notifiche push FCM (release 1.3.2): credenziale Firebase
+    // Admin SOLO da ambiente.
+    push: readPushConfig(env)
   };
 }
 
@@ -67,6 +77,9 @@ function readBody(req) {
 
 function createTokenServer(config) {
   const cfg = config && typeof config === 'object' ? config : readConfig();
+  const aiJobs = cfg.aiJobs || createAiJobs({ ...(cfg.ai || {}), fetchFn: cfg.aiFetchFn });
+  const payments = cfg.paymentsService || createPaymentsService(cfg.payments || {}, cfg.stripeClientFactory);
+  const push = cfg.pushSender || createPushSender({ ...(cfg.push || {}), fetchFn: cfg.pushFetchFn });
   return http.createServer(async (req, res) => {
     try {
       if (req.method === 'OPTIONS') {
@@ -83,8 +96,101 @@ function createTokenServer(config) {
         sendJson(res, 200, { ok: true });
         return;
       }
+      // --- Sezione AI: stato, generazione, stato dei lavori ------
+      if (url.pathname === '/ai/status') {
+        sendJson(res, 200, { available: aiJobs.available() });
+        return;
+      }
+      if (url.pathname === '/ai/generate' && req.method === 'POST') {
+        const raw = await readBody(req);
+        const body = raw.trim() ? JSON.parse(raw) : {};
+        try {
+          const result = await aiJobs.generate({
+            jobId: String(body.jobId || ''),
+            kind: String(body.kind || ''),
+            tier: String(body.tier || ''),
+            prompt: String(body.prompt || ''),
+            imageUrl: String(body.imageUrl || ''),
+            clips: body.clips
+          });
+          sendJson(res, 200, result);
+        } catch (error) {
+          sendJson(res, error.status || 400, { error: error.message || 'Generazione non avviata.' });
+        }
+        return;
+      }
+      if (url.pathname.startsWith('/ai/jobs/') && req.method === 'GET') {
+        const providerJobId = decodeURIComponent(url.pathname.slice('/ai/jobs/'.length));
+        try {
+          sendJson(res, 200, await aiJobs.jobStatus(providerJobId));
+        } catch (error) {
+          sendJson(res, 502, { error: error.message || 'Stato del lavoro non disponibile.' });
+        }
+        return;
+      }
+      // --- Notifiche push FCM (release 1.3.2) --------------------
+      if (url.pathname === '/push/status') {
+        sendJson(res, 200, { available: push.available() });
+        return;
+      }
+      if (url.pathname === '/push/send' && req.method === 'POST') {
+        const raw = await readBody(req);
+        const body = raw.trim() ? JSON.parse(raw) : {};
+        const result = await push.send({
+          tokens: Array.isArray(body.tokens) ? body.tokens : [],
+          title: String(body.title || ''),
+          body: String(body.body || ''),
+          data: body.data && typeof body.data === 'object' ? body.data : {}
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+      // --- Pagamenti Stripe Connect (blocco F) -------------------
+      if (url.pathname === '/payments/status') {
+        sendJson(res, 200, { available: payments.available(), mode: payments.mode(), publishableKey: payments.publishableKey() });
+        return;
+      }
+      if (url.pathname === '/payments/connect-link' && req.method === 'POST') {
+        const raw = await readBody(req);
+        const body = raw.trim() ? JSON.parse(raw) : {};
+        try {
+          sendJson(res, 200, await payments.createConnectLink({ accountId: String(body.accountId || ''), email: String(body.email || '') }));
+        } catch (error) { sendJson(res, error.status || 400, { error: error.message || 'Collegamento Stripe non riuscito.' }); }
+        return;
+      }
+      if (url.pathname.startsWith('/payments/account/') && req.method === 'GET') {
+        const accountId = decodeURIComponent(url.pathname.slice('/payments/account/'.length));
+        try { sendJson(res, 200, await payments.accountStatus(accountId)); }
+        catch (error) { sendJson(res, error.status || 400, { error: error.message || 'Stato account non disponibile.' }); }
+        return;
+      }
+      if (url.pathname === '/payments/checkout' && req.method === 'POST') {
+        const raw = await readBody(req);
+        const body = raw.trim() ? JSON.parse(raw) : {};
+        try {
+          sendJson(res, 200, await payments.createCheckout({
+            orderId: String(body.orderId || ''),
+            productName: String(body.productName || ''),
+            totalCents: Number(body.totalCents),
+            sellerAccountId: String(body.sellerAccountId || '')
+          }));
+        } catch (error) { sendJson(res, error.status || 400, { error: error.message || 'Pagamento non avviato.' }); }
+        return;
+      }
+      if (url.pathname.startsWith('/payments/intent/') && req.method === 'GET') {
+        const intentId = decodeURIComponent(url.pathname.slice('/payments/intent/'.length));
+        try { sendJson(res, 200, await payments.intentStatus(intentId)); }
+        catch (error) { sendJson(res, error.status || 400, { error: error.message || 'Stato pagamento non disponibile.' }); }
+        return;
+      }
+      if (url.pathname === '/payments/webhook' && req.method === 'POST') {
+        const raw = await readBody(req);
+        try { sendJson(res, 200, await payments.handleWebhook(raw, req.headers['stripe-signature'] || '')); }
+        catch (error) { sendJson(res, error.status || 400, { error: error.message || 'Webhook non valido.' }); }
+        return;
+      }
       if (url.pathname !== '/token') {
-        sendJson(res, 404, { error: 'Percorso non trovato: usare /token.' });
+        sendJson(res, 404, { error: 'Percorso non trovato: usare /token oppure /ai/status.' });
         return;
       }
       if (!cfg.appId || !cfg.appCertificate) {
