@@ -21,7 +21,12 @@ const { createSign } = require('node:crypto');
 const FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
 const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 
-const CALL_CHANNEL_ID = 'chiamate';
+// Canale notifiche delle chiamate: DEVE coincidere con
+// CALL_NOTIFICATION_CHANNEL.id nell'app (src/push.js). Dalla
+// 1.4.8 è 'chiamate-v2': i canali Android sono immutabili e il
+// vecchio 'chiamate' era nato senza vibrazione e senza la
+// suoneria dell'app. Un test lato app confronta i due valori.
+const CALL_CHANNEL_ID = 'chiamate-v2';
 
 // Costruisce il messaggio FCM (API HTTP v1) per un dispositivo.
 // Le CHIAMATE (data.type «chiamata-in-arrivo») viaggiano da
@@ -30,8 +35,12 @@ const CALL_CHANNEL_ID = 'chiamate';
 // - android.priority HIGH: consegna immediata, il dispositivo si
 //   sveglia anche in riposo (con la priorità normale la notifica
 //   può restare in coda e arrivare in silenzio);
-// - canale dedicato «chiamate» (creato dall'app a importanza
-//   massima, con suono): niente più canale predefinito muto;
+// - canale dedicato «chiamate-v2» (creato dall'app a importanza
+//   massima, con la suoneria dell'app e la vibrazione): niente
+//   più canale predefinito muto. Da Android 8 in su il SUONO lo
+//   decide il CANALE, non la singola notifica: qui NON si mette
+//   default_sound (direbbe «suono di sistema», in conflitto col
+//   canale) — la suoneria arriva dal canale 'chiamate-v2';
 // - notification_priority PRIORITY_MAX e visibility PUBLIC:
 //   comparsa improvvisa a schermo e visibile da schermata di
 //   blocco;
@@ -51,7 +60,6 @@ function buildFcmMessage({ token, title, body, data } = {}) {
         channel_id: CALL_CHANNEL_ID,
         notification_priority: 'PRIORITY_MAX',
         visibility: 'PUBLIC',
-        default_sound: true,
         default_vibrate_timings: true
       }
     };
