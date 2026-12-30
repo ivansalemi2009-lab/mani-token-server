@@ -18,12 +18,18 @@
 //        (accetta anche «channel» al posto di «channelName», il
 //         formato che l'app invia già oggi da src/live.js)
 //   Risposta: { token, appId, channelName, uid, role, expiresInSeconds, expireAt }
+//   GET  /qr        -> conta la scansione (Firestore stats/qr)
+//                      e redirige 302 a https://maninelmondo.it
+//   GET|POST /qr-hit -> conta la scansione, risponde 204
+//                      (beacon della pagina qr.html del sito)
+//   GET  /qr-count  -> { count: N } senza incrementare
 
 const http = require('node:http');
 const { generateAgoraToken } = require('./generate-token');
 const { createAiJobs, readAiConfig } = require('./ai');
 const { createPaymentsService, readPaymentsConfig } = require('./payments');
 const { createPushSender, readPushConfig } = require('./push');
+const { createQrCounter, readQrConfig, QR_TARGET_URL } = require('./qr');
 
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -40,7 +46,10 @@ function readConfig(env = process.env) {
     payments: readPaymentsConfig(env),
     // Notifiche push FCM (release 1.3.2): credenziale Firebase
     // Admin SOLO da ambiente.
-    push: readPushConfig(env)
+    push: readPushConfig(env),
+    // Contatore scansioni QR (2026-12-30): stessa credenziale
+    // Firebase Admin delle push, SOLO da ambiente.
+    qr: readQrConfig(env)
   };
 }
 
@@ -80,6 +89,7 @@ function createTokenServer(config) {
   const aiJobs = cfg.aiJobs || createAiJobs({ ...(cfg.ai || {}), fetchFn: cfg.aiFetchFn });
   const payments = cfg.paymentsService || createPaymentsService(cfg.payments || {}, cfg.stripeClientFactory);
   const push = cfg.pushSender || createPushSender({ ...(cfg.push || {}), fetchFn: cfg.pushFetchFn });
+  const qr = cfg.qrCounter || createQrCounter({ ...(cfg.qr || {}), fetchFn: cfg.qrFetchFn });
   return http.createServer(async (req, res) => {
     try {
       if (req.method === 'OPTIONS') {
@@ -187,6 +197,43 @@ function createTokenServer(config) {
         const raw = await readBody(req);
         try { sendJson(res, 200, await payments.handleWebhook(raw, req.headers['stripe-signature'] || '')); }
         catch (error) { sendJson(res, error.status || 400, { error: error.message || 'Webhook non valido.' }); }
+        return;
+      }
+      // --- Contatore scansioni QR (2026-12-30) ------------------
+      // /qr: conta la scansione e redirige SUBITO alla home del
+      // sito. Il conteggio è best-effort: anche se Firestore non
+      // risponde, il visitatore arriva comunque al sito.
+      if (url.pathname === '/qr' && req.method === 'GET') {
+        await qr.increment().catch(() => {});
+        res.writeHead(302, {
+          Location: QR_TARGET_URL,
+          'Cache-Control': 'no-store'
+        });
+        res.end();
+        return;
+      }
+      // /qr-hit: beacon della pagina qr.html del sito — conta e
+      // risponde 204, nessun redirect (lo fa la pagina stessa).
+      if (url.pathname === '/qr-hit' && (req.method === 'GET' || req.method === 'POST')) {
+        await qr.increment().catch(() => {});
+        res.writeHead(204, {
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'no-store'
+        });
+        res.end();
+        return;
+      }
+      // /qr-count: legge il totale senza incrementare.
+      if (url.pathname === '/qr-count' && req.method === 'GET') {
+        if (!qr.available()) {
+          sendJson(res, 200, { available: false, count: null });
+          return;
+        }
+        try {
+          sendJson(res, 200, { count: await qr.count() });
+        } catch (error) {
+          sendJson(res, 502, { error: error.message || 'Contatore QR non leggibile.' });
+        }
         return;
       }
       if (url.pathname !== '/token') {
