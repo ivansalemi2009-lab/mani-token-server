@@ -28,7 +28,7 @@
 // servizio, accettato per un aiuto in app a basso volume).
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-const DEFAULT_MODEL = 'gemini-2.5-flash-lite';
+const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const DEFAULT_DAILY_LIMIT = 60;
 const DEFAULT_MAX_CHARS = 1000;
 const HISTORY_MAX_ITEMS = 8;
