@@ -29,6 +29,7 @@ const { generateAgoraToken } = require('./generate-token');
 const { createAiJobs, readAiConfig } = require('./ai');
 const { createPaymentsService, readPaymentsConfig } = require('./payments');
 const { createPushSender, readPushConfig } = require('./push');
+const { createRecordingService, readRecordingConfig } = require('./recording');
 const { createQrCounter, readQrConfig, QR_TARGET_URL } = require('./qr');
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -47,6 +48,9 @@ function readConfig(env = process.env) {
     // Notifiche push FCM (release 1.3.2): credenziale Firebase
     // Admin SOLO da ambiente.
     push: readPushConfig(env),
+    // Registrazione cloud delle dirette / replay (release 1.5.6):
+    // credenziali REST Agora e bucket SOLO da ambiente.
+    recording: readRecordingConfig(env),
     // Contatore scansioni QR (2026-12-30): stessa credenziale
     // Firebase Admin delle push, SOLO da ambiente.
     qr: readQrConfig(env)
@@ -89,6 +93,7 @@ function createTokenServer(config) {
   const aiJobs = cfg.aiJobs || createAiJobs({ ...(cfg.ai || {}), fetchFn: cfg.aiFetchFn });
   const payments = cfg.paymentsService || createPaymentsService(cfg.payments || {}, cfg.stripeClientFactory);
   const push = cfg.pushSender || createPushSender({ ...(cfg.push || {}), fetchFn: cfg.pushFetchFn });
+  const recording = cfg.recordingService || createRecordingService({ ...(cfg.recording || {}), fetchFn: cfg.recordingFetchFn });
   const qr = cfg.qrCounter || createQrCounter({ ...(cfg.qr || {}), fetchFn: cfg.qrFetchFn });
   return http.createServer(async (req, res) => {
     try {
@@ -197,6 +202,54 @@ function createTokenServer(config) {
         const raw = await readBody(req);
         try { sendJson(res, 200, await payments.handleWebhook(raw, req.headers['stripe-signature'] || '')); }
         catch (error) { sendJson(res, error.status || 400, { error: error.message || 'Webhook non valido.' }); }
+        return;
+      }
+      // --- Registrazione cloud delle dirette (release 1.5.6) --
+      if (url.pathname === '/recording/status') {
+        sendJson(res, 200, { available: recording.available() });
+        return;
+      }
+      if (url.pathname === '/recording/start' && req.method === 'POST') {
+        const raw = await readBody(req);
+        const body = raw.trim() ? JSON.parse(raw) : {};
+        try {
+          sendJson(res, 200, await recording.start({
+            channelName: body.channelName || body.channel,
+            liveId: String(body.liveId || '')
+          }));
+        } catch (error) { sendJson(res, error.status || 502, { error: error.message || 'Registrazione non avviata.' }); }
+        return;
+      }
+      if (url.pathname === '/recording/stop' && req.method === 'POST') {
+        const raw = await readBody(req);
+        const body = raw.trim() ? JSON.parse(raw) : {};
+        try {
+          sendJson(res, 200, await recording.stop({
+            channelName: body.channelName || body.channel,
+            resourceId: String(body.resourceId || ''),
+            sid: String(body.sid || '')
+          }));
+        } catch (error) { sendJson(res, error.status || 502, { error: error.message || 'Registrazione non fermata.' }); }
+        return;
+      }
+      if (url.pathname === '/recording/query' && req.method === 'POST') {
+        const raw = await readBody(req);
+        const body = raw.trim() ? JSON.parse(raw) : {};
+        try {
+          sendJson(res, 200, await recording.query({
+            resourceId: String(body.resourceId || ''),
+            sid: String(body.sid || '')
+          }));
+        } catch (error) { sendJson(res, error.status || 502, { error: error.message || 'Stato registrazione non disponibile.' }); }
+        return;
+      }
+      if (url.pathname === '/recording/webhook' && req.method === 'POST') {
+        const raw = await readBody(req);
+        const body = raw.trim() ? JSON.parse(raw) : {};
+        // Il webhook risponde sempre 200 (Agora ritenta in caso
+        // di errore): l'evento si conserva come riscontro, lo
+        // stato vero lo dà /recording/query.
+        sendJson(res, 200, recording.handleWebhook(body));
         return;
       }
       // --- Contatore scansioni QR (2026-12-30) ------------------
