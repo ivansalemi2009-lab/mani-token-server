@@ -100,8 +100,10 @@ function createQrCounter({ serviceAccount, projectId, fetchFn } = {}) {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({
           writes: [{
-            update: { name: docName(), fields: {} },
-            updateTransforms: [{ fieldPath: 'count', increment: { integerValue: '1' } }]
+            transform: {
+            document: docName(),
+              fieldTransforms: [{ fieldPath: 'count', increment: { integerValue: '1' } }]
+            }
           }]
         })
       });
