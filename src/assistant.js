@@ -113,17 +113,34 @@ function createAssistantService(config = {}, fetchFn, nowFn) {
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey },
         body: JSON.stringify(payload)
       });
-      if (!res || res.ok === false) return { status: 200, body: { available: false } };
+      if (!res || res.ok === false) {
+        // Diagnostica (31/12): l'errore di Google va registrato e
+        // riportato nel campo detail, altrimenti il guasto resta
+        // invisibile sia nei log sia nell'app. Nessun segreto:
+        // solo codice e messaggio dell'errore a monte.
+        let detail = `HTTP ${res && res.status ? res.status : 'nessuna risposta'}`;
+        try {
+          const errText = typeof res.text === 'function' ? await res.text() : '';
+          if (errText) detail += ` — ${String(errText).slice(0, 300)}`;
+        } catch { /* il dettaglio resta il solo codice */ }
+        console.error(`[assistant] Gemini non OK: ${detail}`);
+        return { status: 200, body: { available: false, detail } };
+      }
       const body = typeof res.json === 'function' ? await res.json().catch(() => null) : null;
       const parts = body?.candidates?.[0]?.content?.parts;
       reply = (Array.isArray(parts) ? parts : [])
         .map(part => (part && typeof part.text === 'string' ? part.text : ''))
         .join('')
         .trim();
-    } catch {
-      return { status: 200, body: { available: false } };
+    } catch (err) {
+      const detail = `Eccezione di rete: ${err && err.message ? err.message : 'errore sconosciuto'}`;
+      console.error(`[assistant] ${detail}`);
+      return { status: 200, body: { available: false, detail } };
     }
-    if (!reply) return { status: 200, body: { available: false } };
+    if (!reply) {
+      console.error('[assistant] Gemini ha risposto senza testo utilizzabile.');
+      return { status: 200, body: { available: false, detail: 'Risposta di Gemini senza testo' } };
+    }
     // Il conteggio sale solo per le risposte riuscite: un
     // fallimento del servizio non deve mangiare il tetto
     // giornaliero dell'utente.
