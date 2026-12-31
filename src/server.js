@@ -31,6 +31,8 @@ const { createPaymentsService, readPaymentsConfig } = require('./payments');
 const { createPushSender, readPushConfig } = require('./push');
 const { createRecordingService, readRecordingConfig } = require('./recording');
 const { createQrCounter, readQrConfig, QR_TARGET_URL } = require('./qr');
+const { createAssistantService, readAssistantConfig } = require('./assistant');
+const { createSpotifyService, readSpotifyConfig } = require('./spotify');
 
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -53,7 +55,16 @@ function readConfig(env = process.env) {
     recording: readRecordingConfig(env),
     // Contatore scansioni QR (2026-12-30): stessa credenziale
     // Firebase Admin delle push, SOLO da ambiente.
-    qr: readQrConfig(env)
+    qr: readQrConfig(env),
+    // Assistente in app (release 1.7.1): chiave del servizio
+    // esterno SOLO da ambiente; senza, le rotte dichiarano
+    // available:false e l'app mostra «Assistente in arrivo».
+    assistant: readAssistantConfig(env),
+    // Collegamento Spotify nel Profilo (release 1.7.1, punto
+    // 20): credenziali SOLO da ambiente; senza, le rotte
+    // dichiarano available:false e l'app mostra «Collegamento
+    // Spotify in arrivo».
+    spotify: readSpotifyConfig(env)
   };
 }
 
@@ -95,6 +106,8 @@ function createTokenServer(config) {
   const push = cfg.pushSender || createPushSender({ ...(cfg.push || {}), fetchFn: cfg.pushFetchFn });
   const recording = cfg.recordingService || createRecordingService({ ...(cfg.recording || {}), fetchFn: cfg.recordingFetchFn });
   const qr = cfg.qrCounter || createQrCounter({ ...(cfg.qr || {}), fetchFn: cfg.qrFetchFn });
+  const assistant = cfg.assistantService || createAssistantService(cfg.assistant || {}, cfg.assistantFetchFn);
+  const spotify = cfg.spotifyService || createSpotifyService(cfg.spotify || {}, cfg.spotifyFetchFn);
   return http.createServer(async (req, res) => {
     try {
       if (req.method === 'OPTIONS') {
@@ -109,6 +122,67 @@ function createTokenServer(config) {
       const url = new URL(req.url, 'http://localhost');
       if (url.pathname === '/health') {
         sendJson(res, 200, { ok: true });
+        return;
+      }
+      // --- Assistente in app (release 1.7.1) --------------------
+      if (url.pathname === '/assistant/status') {
+        sendJson(res, 200, { available: assistant.available() });
+        return;
+      }
+      if (url.pathname === '/assistant' && req.method === 'POST') {
+        const raw = await readBody(req);
+        const body = raw.trim() ? JSON.parse(raw) : {};
+        const result = await assistant.ask({
+          userId: String(body.userId || ''),
+          message: body.message,
+          history: body.history
+        });
+        sendJson(res, result.status, result.body);
+        return;
+      }
+      // --- Collegamento Spotify (release 1.7.1, punto 20) ------
+      if (url.pathname === '/spotify/status') {
+        sendJson(res, 200, { available: spotify.available() });
+        return;
+      }
+      if (url.pathname === '/spotify/login') {
+        const userId = String(url.searchParams.get('userId') || '');
+        const target = spotify.loginUrl(userId);
+        if (!target) { sendJson(res, 503, { available: false, error: 'Collegamento Spotify non configurato.' }); return; }
+        res.writeHead(302, { Location: target });
+        res.end();
+        return;
+      }
+      if (url.pathname === '/spotify/callback') {
+        const result = await spotify.handleCallback({
+          code: url.searchParams.get('code') || '',
+          state: url.searchParams.get('state') || '',
+          error: url.searchParams.get('error') || ''
+        });
+        res.writeHead(302, { Location: spotify.returnUrl(result.ok ? 'linked' : 'error') });
+        res.end();
+        return;
+      }
+      if (url.pathname === '/spotify/playlists') {
+        const result = await spotify.playlists(String(url.searchParams.get('userId') || ''));
+        sendJson(res, 200, result);
+        return;
+      }
+      if (url.pathname === '/spotify/playlist-tracks') {
+        const result = await spotify.playlistTracks(String(url.searchParams.get('userId') || ''), String(url.searchParams.get('playlistId') || ''));
+        sendJson(res, 200, result);
+        return;
+      }
+      if (url.pathname === '/spotify/search') {
+        const result = await spotify.search(String(url.searchParams.get('userId') || ''), String(url.searchParams.get('q') || ''));
+        sendJson(res, 200, result);
+        return;
+      }
+      if (url.pathname === '/spotify/unlink' && req.method === 'POST') {
+        const raw = await readBody(req);
+        const body = raw.trim() ? JSON.parse(raw) : {};
+        const result = await spotify.unlink(String(body.userId || ''));
+        sendJson(res, 200, result);
         return;
       }
       // --- Sezione AI: stato, generazione, stato dei lavori ------
