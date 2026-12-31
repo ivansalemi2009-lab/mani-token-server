@@ -29,7 +29,7 @@
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
-const DEFAULT_DAILY_LIMIT = 60;
+const DEFAULT_DAILY_LIMIT = Number.MAX_SAFE_INTEGER; // Illimitato per decisione di Ivan (31/12): nessun tetto giornaliero lato nostro.
 const DEFAULT_MAX_CHARS = 1000;
 const HISTORY_MAX_ITEMS = 8;
 
