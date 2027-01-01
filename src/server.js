@@ -23,6 +23,14 @@
 //   GET|POST /qr-hit -> conta la scansione, risponde 204
 //                      (beacon della pagina qr.html del sito)
 //   GET  /qr-count  -> { count: N } senza incrementare
+//   GET|POST /visit?src=FONTE -> conta una visita al sito
+//                      (risponde 204; fonte: google, facebook,
+//                      tiktok, linkedin, youtube, instagram,
+//                      direct, qr, other — fuori lista = other,
+//                      assente = dal Referer, poi direct)
+//   GET  /visit-count -> { total: N, bySource: {...} } senza
+//                      incrementare (contatore generale visite
+//                      al sito, documento Firestore stats/visits)
 
 const http = require('node:http');
 const { generateAgoraToken } = require('./generate-token');
@@ -31,6 +39,16 @@ const { createPaymentsService, readPaymentsConfig } = require('./payments');
 const { createPushSender, readPushConfig } = require('./push');
 const { createRecordingService, readRecordingConfig } = require('./recording');
 const { createQrCounter, readQrConfig, QR_TARGET_URL } = require('./qr');
+const { createVisitCounter, readVisitsConfig, sourceFromReferrer } = require('./visits');
+
+// Destinazione del redirect di /qr: la home del sito con il
+// marcatore `#qr` nell'URL. Serve allo script del contatore
+// visite nelle pagine del sito: quando vede `#qr` NON invia
+// il suo beacon (la scansione è già stata contata qui, con
+// fonte `qr`) e rimuove il marcatore dalla barra degli
+// indirizzi. Così ogni arrivo dal QR conta UNA volta sola
+// nel contatore generale, con la fonte giusta.
+const QR_REDIRECT_URL = `${QR_TARGET_URL}/#qr`;
 const { createAssistantService, readAssistantConfig } = require('./assistant');
 const { createSpotifyService, readSpotifyConfig } = require('./spotify');
 
@@ -56,6 +74,9 @@ function readConfig(env = process.env) {
     // Contatore scansioni QR (2026-12-30): stessa credenziale
     // Firebase Admin delle push, SOLO da ambiente.
     qr: readQrConfig(env),
+    // Contatore generale delle visite al sito (2027-01-01):
+    // stessa credenziale Firebase Admin, SOLO da ambiente.
+    visits: readVisitsConfig(env),
     // Assistente in app (release 1.7.1): chiave del servizio
     // esterno SOLO da ambiente; senza, le rotte dichiarano
     // available:false e l'app mostra «Assistente in arrivo».
@@ -106,6 +127,7 @@ function createTokenServer(config) {
   const push = cfg.pushSender || createPushSender({ ...(cfg.push || {}), fetchFn: cfg.pushFetchFn });
   const recording = cfg.recordingService || createRecordingService({ ...(cfg.recording || {}), fetchFn: cfg.recordingFetchFn });
   const qr = cfg.qrCounter || createQrCounter({ ...(cfg.qr || {}), fetchFn: cfg.qrFetchFn });
+  const visits = cfg.visitsCounter || createVisitCounter({ ...(cfg.visits || {}), fetchFn: cfg.visitsFetchFn });
   const assistant = cfg.assistantService || createAssistantService(cfg.assistant || {}, cfg.assistantFetchFn);
   const spotify = cfg.spotifyService || createSpotifyService(cfg.spotify || {}, cfg.spotifyFetchFn);
   return http.createServer(async (req, res) => {
@@ -332,8 +354,11 @@ function createTokenServer(config) {
       // risponde, il visitatore arriva comunque al sito.
       if (url.pathname === '/qr' && req.method === 'GET') {
         await qr.increment().catch(() => {});
+        // La scansione conta anche nel contatore generale
+        // delle visite, con fonte `qr`.
+        await visits.increment('qr').catch(() => {});
         res.writeHead(302, {
-          Location: QR_TARGET_URL,
+          Location: QR_REDIRECT_URL,
           'Cache-Control': 'no-store'
         });
         res.end();
@@ -343,6 +368,7 @@ function createTokenServer(config) {
       // risponde 204, nessun redirect (lo fa la pagina stessa).
       if (url.pathname === '/qr-hit' && (req.method === 'GET' || req.method === 'POST')) {
         await qr.increment().catch(() => {});
+        await visits.increment('qr').catch(() => {});
         res.writeHead(204, {
           'Access-Control-Allow-Origin': '*',
           'Cache-Control': 'no-store'
@@ -360,6 +386,47 @@ function createTokenServer(config) {
           sendJson(res, 200, { count: await qr.count() });
         } catch (error) {
           sendJson(res, 502, { error: error.message || 'Contatore QR non leggibile.' });
+        }
+        return;
+      }
+      // --- Contatore generale visite al sito (2027-01-01) -------
+      // /visit: beacon invisibile delle pagine del sito — conta
+      // una visita a ogni caricamento e risponde 204. La fonte
+      // arriva dal parametro `src` (o `source`) della query o,
+      // per POST, dal corpo JSON; se manca, si ricava dall'header
+      // Referer; in ultima istanza è `direct`. Il conteggio è
+      // best-effort: la risposta parte comunque.
+      if (url.pathname === '/visit' && (req.method === 'GET' || req.method === 'POST')) {
+        let source = url.searchParams.get('src') || url.searchParams.get('source') || '';
+        if (!source && req.method === 'POST') {
+          const raw = await readBody(req).catch(() => '');
+          if (raw && raw.trim()) {
+            try {
+              const body = JSON.parse(raw);
+              source = String(body.src || body.source || '');
+            } catch { source = ''; }
+          }
+        }
+        if (!source) source = sourceFromReferrer(req.headers.referer || '');
+        await visits.increment(source).catch(() => {});
+        res.writeHead(204, {
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'no-store'
+        });
+        res.end();
+        return;
+      }
+      // /visit-count: legge totale e ripartizione per fonte
+      // senza incrementare.
+      if (url.pathname === '/visit-count' && req.method === 'GET') {
+        if (!visits.available()) {
+          sendJson(res, 200, { available: false, total: null, bySource: null });
+          return;
+        }
+        try {
+          sendJson(res, 200, await visits.counts());
+        } catch (error) {
+          sendJson(res, 502, { error: error.message || 'Contatore visite non leggibile.' });
         }
         return;
       }
